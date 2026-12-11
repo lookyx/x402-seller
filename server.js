@@ -363,10 +363,18 @@ const PAYMENT_ROUTES = {
         mimeType: "application/json",
         extensions: {
           ...declareDiscoveryExtension({
-            input: { address: "Tokyo, Japan" },
+            // `place`, not `address`: agentic-router (this seller's largest repeat
+            // buyer) fills a required param named `address` with its own wallet
+            // address, and between 2026-12-07 and 12-10 it paid for four
+            // /geo/lookup calls that way, each answered 404 and so never settled.
+            // `address` is still accepted (and documented) for existing callers.
+            input: { place: "Tokyo, Japan" },
             inputSchema: {
-              properties: { address: { type: "string", description: "Address or place name to geocode" } },
-              required: ["address"],
+              properties: {
+                place: { type: "string", description: "Address, place name or city to geocode (e.g. \"Tokyo, Japan\")" },
+                address: { type: "string", description: "Older name for place, still accepted" },
+              },
+              required: ["place"],
             },
             output: {
               example: { query: "Tokyo, Japan", lat: 35.6762, lng: 139.6503, timezone: "Asia/Tokyo", display_name: "Tokyo, Japan" },
@@ -850,14 +858,16 @@ const PAYMENT_ROUTES = {
       },
       "GET /ocean/tides": {
         accepts: [{ scheme: "exact", price: PRICE_PER_LOOKUP, network: NETWORK, payTo: PAY_TO }],
-        description: "U.S. coastal tide data from NOAA — when's the next high or low tide, or what's the water level right now: high/low tide predictions for the next 48 hours (product=predictions, default), or the latest observed water level (product=water_level). Identify the location by NOAA CO-OPS station ID, or just pass lat+lng and the nearest station is used automatically (distanceKm in the response says how far it is). Heights in feet above MLLW datum, times in GMT.",
+        // Kept under the facilitator's description limit (gotcha #12): it was
+        // 458 bytes before the default-station sentence, so the rest was tightened.
+        description: "US coastal tides from NOAA: when's the next high or low tide, or the water level right now. High/low predictions for the next 48 hours (product=predictions, default) or the latest observed water level (product=water_level). Pass a NOAA CO-OPS station ID, or lat+lng for the nearest station (distanceKm says how far); with neither, San Francisco (9414290) is used. Feet above MLLW, times in GMT.",
         mimeType: "application/json",
         extensions: {
           ...declareDiscoveryExtension({
             input: { lat: "37.7749", lng: "-122.4194", product: "predictions" },
             inputSchema: {
               properties: {
-                station: { type: "string", description: "NOAA CO-OPS station ID (e.g. 9414290 for San Francisco); omit to resolve by lat/lng instead" },
+                station: { type: "string", description: "NOAA CO-OPS station ID (e.g. 9414290 for San Francisco); omit to resolve by lat/lng instead. With no station and no lat/lng, 9414290 is used" },
                 lat: { type: "string", description: "Latitude — used with lng to find the nearest NOAA station when no station ID is given" },
                 lng: { type: "string", description: "Longitude — used with lat to find the nearest NOAA station when no station ID is given" },
                 product: { type: "string", enum: ["predictions", "water_level"], description: "predictions = next 48h high/low tides (default); water_level = latest observed reading" },
@@ -877,6 +887,7 @@ const PAYMENT_ROUTES = {
                   station: { type: "string" }, stationName: { type: ["string", "null"] },
                   lat: { type: ["number", "null"] }, lng: { type: ["number", "null"] },
                   distanceKm: { type: "number", description: "Distance from the requested lat/lng to the station used; only present when resolved by lat/lng" },
+                  defaultStation: { type: "boolean", description: "True when no station or lat/lng was given and the default San Francisco station (9414290) was used; only present then" },
                   product: { type: "string" }, datum: { type: "string" },
                   units: { type: "string" }, timeZone: { type: "string" },
                   tides: { type: "array", description: "High/low tide predictions for the next 48 hours; present only when product=predictions" },
@@ -917,6 +928,8 @@ const PAYMENT_ROUTES = {
                   streamflowCfs: { type: ["number", "null"] }, gaugeHeightFt: { type: ["number", "null"] },
                   time: { type: ["string", "null"] }, provisional: { type: "boolean" },
                   attribution: { type: "string" }, source: { type: "string" },
+                  stale: { type: "boolean", description: "True only when USGS did not answer and the last reading this server received (at most 3 hours old) was returned instead" },
+                  staleMinutes: { type: "number", description: "Age of that last reading in minutes; present only when stale" },
                 },
               },
             },
@@ -1279,7 +1292,7 @@ app.get("/", (req, res) => {
     status: "live",
     commit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) || "dev",
     paid_endpoints: [
-      "GET /geo/lookup?address=...",
+      "GET /geo/lookup?place=... (address, place name or city; address=... also accepted)",
       "GET /geo/reverse?lat=...&lng=...",
       "GET /oil/price?benchmark=wti|brent (crude oil spot price)",
       "GET /gas/price (Henry Hub natural gas spot price)",
@@ -1592,8 +1605,17 @@ async function cityInsteadOf(searchAnswer, address) {
   return (await placeNamed([suffixed[1], ...qualifiers].join(","), suffixed[1], qualifiers, "city")) || null;
 }
 
-async function geoLookupLogic({ address }) {
-  if (!address) throw new HttpError(400, "Missing required query param: address");
+// A whole EVM address (0x + 40 hex) is never a place. It arrives when a router
+// fills `address` with its own wallet, so say what to send instead.
+const EVM_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+
+async function geoLookupLogic(args) {
+  // `place` is the advertised name; `address` is the older one, still accepted.
+  const address = (args.place || args.address || "").trim();
+  if (!address) throw new HttpError(400, "Missing required query param: place (an address, place name or city, e.g. Tokyo, Japan)");
+  if (EVM_ADDRESS.test(address)) {
+    throw new HttpError(400, "That is a wallet address, not a place. Pass place=<address, place name or city>, e.g. place=Tokyo, Japan");
+  }
   try {
     const { data } = await locationIqGet("https://us1.locationiq.com/v1/search", {
       timeout: UPSTREAM_TIMEOUT_MS,
@@ -2682,6 +2704,8 @@ async function nearestNoaaStation(product, lat, lng) {
   return best;
 }
 
+const TIDES_DEFAULT_STATION = "9414290"; // San Francisco, the documented example
+
 async function oceanTidesLogic(args) {
   let { station } = args;
   const product = (args.product || "predictions").toLowerCase();
@@ -2689,6 +2713,16 @@ async function oceanTidesLogic(args) {
     throw new HttpError(400, "product must be 'predictions' or 'water_level'");
   }
   let resolved = null;
+  let defaultStation = false;
+  // A call with no location at all used to be a 400. agentic-router, this
+  // seller's largest repeat buyer, sends exactly that (product=predictions and
+  // nothing else) and paid for it five times between 2026-12-06 and 12-11, none
+  // of which settled. It now gets the documented default station, flagged.
+  // Only when neither lat nor lng was sent: one without the other is still a 400.
+  if (!station && !args.lat && !args.lng) {
+    station = TIDES_DEFAULT_STATION;
+    defaultStation = true;
+  }
   if (!station) {
     const lat = parseFloat(args.lat);
     const lng = parseFloat(args.lng);
@@ -2731,6 +2765,7 @@ async function oceanTidesLogic(args) {
       lat: meta.lat ? parseFloat(meta.lat) : stationMeta?.lat ?? null,
       lng: meta.lon ? parseFloat(meta.lon) : stationMeta?.lng ?? null,
       ...(resolved ? { distanceKm: Number(resolved.distanceKm.toFixed(2)) } : {}),
+      ...(defaultStation ? { defaultStation: true } : {}),
       product, datum: "MLLW", units: "feet", timeZone: "GMT",
       source: "NOAA Center for Operational Oceanographic Products and Services (CO-OPS)",
     };
@@ -2754,8 +2789,49 @@ async function oceanTidesLogic(args) {
 }
 app.get("/ocean/tides", (req, res) => runHandler(res, () => oceanTidesLogic(req.query)));
 
+// Last good reading per site. Between 2026-12-07 and 12-09 two of four paid
+// /water/streamflow calls (agentic-router, then probe402, which publishes
+// delivery scores) ended in a 502 after ~16 s of USGS not answering, both for
+// the documented example site 09380000. USGS publishes instantaneous values
+// about every 15 minutes, so:
+//   - a reading under STREAMFLOW_FRESH_MS old is served without asking USGS;
+//   - when USGS fails, a reading under STREAMFLOW_STALE_MAX_MS old is served
+//     instead of a 502, marked stale with its age, so the buyer can judge it.
+// A 404 (no such site, no data) is an answer and is never covered up.
+const STREAMFLOW_FRESH_MS = 10 * 60_000;
+const STREAMFLOW_STALE_MAX_MS = 3 * 60 * 60_000;
+const STREAMFLOW_CACHE_MAX_SITES = 500;
+const streamflowCache = new Map(); // site -> { result, fetchedAt }
+
+function rememberStreamflow(site, result) {
+  streamflowCache.delete(site);
+  streamflowCache.set(site, { result, fetchedAt: Date.now() });
+  if (streamflowCache.size > STREAMFLOW_CACHE_MAX_SITES) {
+    streamflowCache.delete(streamflowCache.keys().next().value); // oldest first
+  }
+}
+
 async function waterStreamflowLogic({ site }) {
   if (!site) throw new HttpError(400, "Missing required query param: site (USGS site number, e.g. 09380000)");
+  const cached = streamflowCache.get(site);
+  if (cached && Date.now() - cached.fetchedAt < STREAMFLOW_FRESH_MS) return cached.result;
+  try {
+    return await fetchStreamflow(site);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 502 && cached
+        && Date.now() - cached.fetchedAt < STREAMFLOW_STALE_MAX_MS) {
+      return {
+        ...cached.result,
+        stale: true,
+        staleMinutes: Math.round((Date.now() - cached.fetchedAt) / 60_000),
+        staleReason: "USGS did not answer just now; this is the last reading this server received",
+      };
+    }
+    throw err;
+  }
+}
+
+async function fetchStreamflow(site) {
   try {
     const { data } = await upstreamGet("https://waterservices.usgs.gov/nwis/iv/", {
       params: { format: "json", sites: site, parameterCd: "00060,00065", siteStatus: "all" },
@@ -2787,6 +2863,7 @@ async function waterStreamflowLogic({ site }) {
     if (result.streamflowCfs === null && result.gaugeHeightFt === null) {
       throw new HttpError(404, `Site '${site}' exists but reports no current streamflow or gauge height data`);
     }
+    rememberStreamflow(site, result);
     return result;
   } catch (err) {
     if (err instanceof HttpError) throw err;

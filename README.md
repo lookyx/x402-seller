@@ -9,7 +9,7 @@ Agents pay per call in USDC on Base, no accounts, no API keys on their end, no s
 
 | Endpoint | Sells | Price |
 |---|---|---|
-| `GET /geo/lookup?address=...` | Address → lat/lng + IANA timezone (LocationIQ) | $0.001 |
+| `GET /geo/lookup?place=...` | Address or place name → lat/lng + IANA timezone (LocationIQ; `address=` still accepted) | $0.001 |
 | `GET /geo/reverse?lat=...&lng=...` | Coordinates → place name + timezone (LocationIQ) | $0.001 |
 | `GET /oil/price?benchmark=wti\|brent` | Latest daily WTI/Brent spot price (EIA) | $0.005 |
 | `GET /gas/price` | Latest Henry Hub natural gas spot price (EIA) | $0.001 |
@@ -24,7 +24,7 @@ Agents pay per call in USDC on Base, no accounts, no API keys on their end, no s
 | `GET /route/hazards?from=lat,lng&to=lat,lng` | US driving route with active wildfires and NWS alerts along it (LocationIQ, NIFC, NWS) | $0.05 |
 | `GET /chain/balance?address=...&token=...` | Live ETH + ERC20 balance on Base mainnet (Base RPC) | $0.012 |
 | `GET /treasury/debt` | Latest total US national debt "to the penny" (US Treasury) | $0.001 |
-| `GET /ocean/tides?station=...` or `?lat=...&lng=...` | Tide predictions (next 48h) or latest water level at US coastal stations, nearest-station lookup by coordinates (NOAA CO-OPS) | $0.001 |
+| `GET /ocean/tides?station=...` or `?lat=...&lng=...` | Tide predictions (next 48h) or latest water level at US coastal stations, nearest-station lookup by coordinates; San Francisco (9414290) when neither is given (NOAA CO-OPS) | $0.001 |
 | `GET /water/streamflow?site=...` | Real-time river streamflow + gauge height at US stream gauges (USGS) | $0.001 |
 | `GET /water/flood-risk?site=...` | River level against official NWS flood stages, with flood category and trend (USGS, NOAA) | $0.05 |
 | `GET /fire/risk?lat=...&lng=...` | Active US wildfires near a point, with fire weather and smoke (NIFC, NWS, AirNow) | $0.05 |
@@ -77,7 +77,7 @@ npm start
 
 Test the unpaid flow:
 ```bash
-curl -i "http://localhost:4021/geo/lookup?address=Tokyo"
+curl -i "http://localhost:4021/geo/lookup?place=Tokyo"
 ```
 You should get `402 Payment Required` — that's correct, the paywall is working.
 
